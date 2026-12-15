@@ -7,6 +7,7 @@ import base64
 import random
 import asyncio
 import logging
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -81,7 +82,7 @@ FRECUENCIAS = {
 }
 
 
-# --- PERSISTENCIA DE DATOS ---
+# --- PERSISTENCIA Y UTILIDADES ---
 def cargar_datos() -> dict:
     por_defecto = {
         "owner_id": None,
@@ -95,6 +96,7 @@ def cargar_datos() -> dict:
         "patrulla_fantasmas": True,
         "juegos_activos": True,
         "reglas_foto_id": None,
+        "alter_ego": None,
         "texto_bienvenida": "👋 ¡Bienvenido/a a <b>El Refugio</b>, {usuario}! Ponte cómodo/a y échale un ojo a las /reglas antes de liarla.",
         "texto_despedida": "🚪 {usuario} ha abandonado <b>El Refugio</b>. Cierra al salir, que entra corriente.",
         "texto_reglas": (
@@ -125,6 +127,11 @@ def cargar_datos() -> dict:
 def guardar_datos(datos: dict):
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(datos, f, ensure_ascii=False, indent=2)
+
+
+def normalizar_texto(txt: str) -> str:
+    txt = txt.lower().strip().lstrip("@")
+    return "".join(c for c in unicodedata.normalize("NFD", txt) if unicodedata.category(c) != "Mn")
 
 
 def nombre_bonito(user) -> str:
@@ -173,7 +180,7 @@ async def tiene_foto_perfil(bot, uid: int) -> bool:
         return True
 
 
-# --- PERMISOS (ÁNGEL PROPIETARIO Y ADMINS) ---
+# --- PERMISOS E IDENTIDAD CAMALEÓNICA ---
 async def verificar_propietario(context: ContextTypes.DEFAULT_TYPE, datos: dict, user, chat=None) -> bool:
     if not user or user.is_bot:
         return False
@@ -215,7 +222,194 @@ async def es_autorizado(context: ContextTypes.DEFAULT_TYPE, datos: dict, user, c
     return False
 
 
-# --- CEREBRO IA (TEXTO Y VISIÓN MULTIMODAL CON GEMINI) ---
+def buscar_miembro_por_nombre(datos: dict, nombre_buscado: str):
+    objetivo = normalizar_texto(nombre_buscado)
+    if not objetivo:
+        return None
+    for m in datos.get("miembros", {}).values():
+        nom = normalizar_texto(m.get("nombre", ""))
+        etq = normalizar_texto(m.get("etiqueta", ""))
+        if objetivo == nom or objetivo == etq:
+            return m
+    for m in datos.get("miembros", {}).values():
+        nom = normalizar_texto(m.get("nombre", ""))
+        etq = normalizar_texto(m.get("etiqueta", ""))
+        if len(objetivo) >= 3 and (objetivo in nom or objetivo in etq or (nom and nom in objetivo)):
+            return m
+    return None
+
+
+async def extraer_identidad_ia(texto: str, owner_name: str) -> dict:
+    if GEMINI_API_KEY:
+        prompt = (
+            "Analiza esta orden dada a un bot de Telegram y devuelve ÚNICAMENTE un JSON válido sin texto extra ni markdown:\n"
+            f"Orden: \"{texto}\"\n"
+            "Campos requeridos:\n"
+            "- \"nombre\": nombre o personaje que el bot debe adoptar (si dice 'eres yo' o 'como yo', pon exactamente \"YO\").\n"
+            "- \"tono\": \"dulce\" si pide hablar dulce/cariñoso, \"hdp\" si pide ser cabrón/borde/duro, \"adaptativo\" si pide normal, o null si no especifica.\n"
+            "- \"instruccion\": el resto de indicaciones de comportamiento que pide (o cadena vacía \"\")."
+        )
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 150},
+        }
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            for modelo in GEMINI_MODELS:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={GEMINI_API_KEY}"
+                try:
+                    resp = await client.post(url, json=payload)
+                    if resp.status_code == 200:
+                        raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                        raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
+                        parsed = json.loads(raw)
+                        if parsed.get("nombre"):
+                            return parsed
+                except Exception:
+                    pass
+
+    m = re.search(
+        r"(?i)(?:te llamas|eres|vas a ser|ser[aá]s|hazte pasar por|imita a|tu nombre (?:hoy |ahora )?es)\s+([^\.,;!?\n]+)",
+        texto,
+    )
+    nombre = "Alguien"
+    instruccion = ""
+    if m:
+        resto = m.group(1).strip()
+        partes = re.split(r"(?i)\s+y\s+(?:quiero|que|habla|pon|haz|sé|se)\b", resto, maxsplit=1)
+        nombre = partes[0].strip()
+        if len(partes) > 1:
+            instruccion = partes[1].strip()
+    tono = None
+    if re.search(r"(?i)\bdulce|cariños|majo\b", texto):
+        tono = "dulce"
+    elif re.search(r"(?i)\bhdp|cabr[oó]n|borde|a raya|duro\b", texto):
+        tono = "hdp"
+    return {"nombre": nombre, "tono": tono, "instruccion": instruccion}
+
+
+async def procesar_cambio_identidad(update: Update, context: ContextTypes.DEFAULT_TYPE, datos: dict, user, texto: str) -> bool:
+    bot_info = await context.bot.get_me()
+    alter_actual = datos.get("alter_ego")
+    patrones_nombre = [r"\bvex\b", rf"@{re.escape(bot_info.username)}"]
+    if alter_actual and alter_actual.get("nombre"):
+        patrones_nombre.append(rf"\b{re.escape(alter_actual['nombre'])}\b")
+
+    es_mencion = any(re.search(rf"(?i){p}", texto) for p in patrones_nombre)
+    es_reply = bool(
+        update.effective_message.reply_to_message
+        and update.effective_message.reply_to_message.from_user
+        and update.effective_message.reply_to_message.from_user.id == bot_info.id
+    )
+    if not es_mencion and not es_reply:
+        return False
+
+    if re.search(r"(?i)\b(vuelve a ser vex|vuelve a ser t[uú]|deja de imitar|s[eé] t[uú] mismo|qu[ií]tate el disfraz)\b", texto):
+        if not await es_autorizado(context, datos, user, update.effective_chat):
+            return False
+        datos["alter_ego"] = None
+        guardar_datos(datos)
+        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+        resp = await consultar_ia(
+            datos,
+            "Acabas de quitarte el disfraz y vuelves a ser VEX otra vez. Di una frase corta anunciando que ya has vuelto a ser tú.",
+            incluir_historial=False,
+        )
+        await update.effective_message.reply_text(f"🤖 {resp}")
+        return True
+
+    patron_orden = (
+        r"(?i)\b(?:hoy|esta semana|ahora|de momento|a partir de ahora|por hoy)?\s*"
+        r"(?:te llamas|eres|vas a ser|ser[aá]s|hazte pasar por|imita a|ponte en el papel de|tu nombre (?:hoy |ahora )?es)\b"
+    )
+    if not re.search(patron_orden, texto):
+        return False
+
+    if not await es_autorizado(context, datos, user, update.effective_chat):
+        await update.effective_message.reply_text("⛔ Solo Ángel o los admins pueden cambiarme el nombre o la identidad.")
+        return True
+
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    info_id = await extraer_identidad_ia(texto, datos.get("owner_name", "Ángel"))
+    nombre_raw = str(info_id.get("nombre", "")).strip()
+    tono = info_id.get("tono")
+    instruccion = str(info_id.get("instruccion", "")).strip()
+
+    if tono in ("dulce", "hdp", "adaptativo"):
+        datos["personalidad"] = tono
+
+    es_angel = normalizar_texto(nombre_raw) in ("yo", "mi", "ángel", "angel") and (
+        user.id == datos.get("owner_id") or user.id == ANONYMOUS_ADMIN_ID or normalizar_texto(nombre_raw) in ("yo", "mi")
+    )
+
+    if es_angel:
+        nombre_final = datos.get("owner_name") or (user.first_name if user.id != ANONYMOUS_ADMIN_ID else "Ángel")
+        datos["alter_ego"] = {
+            "nombre": nombre_final,
+            "es_miembro": True,
+            "miembro_id": user.id,
+            "miembro_etiqueta": nombre_final,
+            "es_angel": True,
+            "instruccion": instruccion,
+        }
+        guardar_datos(datos)
+        saludo = await consultar_ia(
+            datos,
+            f"Ángel te acaba de ordenar que hoy te hagas pasar por ÉL ({nombre_final}) en el grupo. "
+            f"Saluda al grupo empezando por algo como '¡Hola chicos, soy {nombre_final}!' y cumple su orden: '{instruccion or 'mantener el orden en el grupo'}'.",
+            incluir_historial=False,
+        )
+        await update.effective_message.reply_text(f"👑 {saludo}")
+        return True
+
+    miembro_encontrado = buscar_miembro_por_nombre(datos, nombre_raw)
+    if miembro_encontrado:
+        nombre_final = miembro_encontrado.get("nombre") or nombre_raw
+        etiqueta_m = miembro_encontrado.get("etiqueta") or nombre_final
+        frases_m = [
+            f["texto"] for f in datos.get("frases_miticas", [])
+            if f.get("autor_id") == miembro_encontrado["id"]
+        ][-5:]
+        datos["alter_ego"] = {
+            "nombre": nombre_final,
+            "es_miembro": True,
+            "miembro_id": miembro_encontrado["id"],
+            "miembro_etiqueta": etiqueta_m,
+            "es_angel": False,
+            "instruccion": instruccion,
+        }
+        guardar_datos(datos)
+        extra_frases = f" Frases típicas suyas en el grupo: {frases_m}." if frases_m else ""
+        saludo = await consultar_ia(
+            datos,
+            f"Te acaban de decir que hoy te llamas '{nombre_final}' y eres {etiqueta_m}, que ES miembro real de este grupo. "
+            f"Preséntate al grupo diciendo '¡Hola chicos, soy {nombre_final}!' y vacílale con mucha gracia imitándole o metiéndote con él/ella.{extra_frases} "
+            f"Instrucción extra de Ángel: '{instruccion}'.",
+            incluir_historial=False,
+        )
+        await update.effective_message.reply_text(f"🎭 {saludo}")
+        return True
+
+    nombre_final = nombre_raw.capitalize() if nombre_raw else "VEX"
+    datos["alter_ego"] = {
+        "nombre": nombre_final,
+        "es_miembro": False,
+        "miembro_id": None,
+        "miembro_etiqueta": None,
+        "es_angel": False,
+        "instruccion": instruccion,
+    }
+    guardar_datos(datos)
+    saludo = await consultar_ia(
+        datos,
+        f"Te acaban de decir que hoy te llamas '{nombre_final}' (un personaje externo que no está en el grupo). "
+        f"Saluda al grupo presentándote como '{nombre_final}' y actúa según tu personalidad actual y esta instrucción: '{instruccion}'.",
+        incluir_historial=False,
+    )
+    await update.effective_message.reply_text(f"🎭 {saludo}")
+    return True
+
+
+# --- CEREBRO IA (TEXTO, VISIÓN E IDENTIDAD ACTIVA) ---
 async def consultar_ia(
     datos: dict,
     instruccion: str,
@@ -227,6 +421,33 @@ async def consultar_ia(
     modo = datos.get("personalidad", "adaptativo")
     system_prompt = PERSONALIDADES.get(modo, PERSONALIDADES["adaptativo"])["prompt"] if usar_personalidad else ""
 
+    alter_ctx = ""
+    alter = datos.get("alter_ego")
+    if usar_personalidad and alter and alter.get("nombre"):
+        nom_a = alter["nombre"]
+        inst_a = alter.get("instruccion") or "actúa de forma natural según tu personalidad"
+        if alter.get("es_angel"):
+            alter_ctx = (
+                f"\n\nROL ACTIVO: Ahora mismo te haces pasar por {nom_a} (el creador y jefe de El Refugio). "
+                f"Habla en primera persona como si fueras {nom_a} y sigue esta orden suya: {inst_a}."
+            )
+        elif alter.get("es_miembro"):
+            etq_a = alter.get("miembro_etiqueta", nom_a)
+            frases_a = [
+                f["texto"] for f in datos.get("frases_miticas", [])
+                if f.get("autor_id") == alter.get("miembro_id")
+            ][-4:]
+            ctx_frases = f" Frases reales suyas para imitarle o vacilarle: {frases_a}." if frases_a else ""
+            alter_ctx = (
+                f"\n\nROL ACTIVO: Ahora mismo te llamas '{nom_a}' y te haces pasar por {etq_a} (miembro del grupo). "
+                f"Habla como si fueras {nom_a}, vacílale con humor y sigue esta orden de Ángel: {inst_a}.{ctx_frases}"
+            )
+        else:
+            alter_ctx = (
+                f"\n\nROL ACTIVO: Ahora mismo te llamas '{nom_a}' y actúas bajo ese nombre/personaje. "
+                f"Sigue esta indicación de Ángel: {inst_a}."
+            )
+
     reglas_ctx = ""
     if usar_personalidad and datos.get("texto_reglas"):
         reglas_ctx = f"\n\nNormas actuales de El Refugio (tenlas en cuenta):\n{datos['texto_reglas'][:500]}"
@@ -237,7 +458,7 @@ async def consultar_ia(
         lineas = [f"- {m['autor']}: {m['texto']}" for m in ultimos]
         contexto_chat = "\n\nÚltimos mensajes del grupo para contexto:\n" + "\n".join(lineas)
 
-    prompt_final = f"{system_prompt}{reglas_ctx}{contexto_chat}\n\nTarea actual: {instruccion}".strip()
+    prompt_final = f"{system_prompt}{alter_ctx}{reglas_ctx}{contexto_chat}\n\nTarea actual: {instruccion}".strip()
 
     if GEMINI_API_KEY:
         parts = [{"text": prompt_final}]
@@ -273,7 +494,7 @@ async def consultar_ia(
             "Me encanta el buen rollo que tenéis hoy por aquí ✨",
             "¡Qué grandes sois! Contad conmigo para cualquier cosa 😊",
         ])
-            return random.choice([
+    return random.choice([
         "Mucho texto y poca acción veo yo hoy por aquí... 😈",
         "¿De verdad me invocáis para esto? Venga, curráoslo un poco más.",
         "Ángel me paga poco para aguantar estas conversaciones, pero venga, os escucho.",
@@ -491,6 +712,8 @@ async def lanzar_juego_quien_dijo(bot, datos: dict, chat_id: int) -> bool:
         reply_markup=InlineKeyboardMarkup(botones),
     )
     return True
+
+
 # --- PANEL /CONFIG CON BOTONES PARA ÁNGEL ---
 def texto_panel_config(datos: dict) -> str:
     pers = PERSONALIDADES[datos.get("personalidad", "adaptativo")]["etiqueta"]
@@ -501,10 +724,14 @@ def texto_panel_config(datos: dict) -> str:
     reg_foto = "🖼️ Con foto guardada" if datos.get("reglas_foto_id") else "📝 Solo texto"
     grupo_ok = "✅ Vinculado" if datos.get("grupo_id") else "⚠️ Escribe /start en el grupo primero"
 
+    alter = datos.get("alter_ego")
+    id_actual = f"🎭 {html.escape(alter['nombre'])} (suplantando)" if (alter and alter.get("nombre")) else "🤖 VEX (original)"
+
     return (
         "⚙️ <b>PANEL DE CONTROL DE VEX — EL REFUGIO</b>\n\n"
         f"👑 <b>Propietario:</b> {html.escape(datos.get('owner_name', 'Ángel'))}\n"
         f"🏠 <b>Estado del grupo:</b> {grupo_ok}\n"
+        f"🪪 <b>Identidad activa:</b> {id_actual}\n"
         f"🎭 <b>Personalidad IA:</b> {pers}\n"
         f"🗣️ <b>Participación en chat:</b> {frec}\n"
         f"🛡️ <b>Supervisión enlaces/spam:</b> {sup}\n"
@@ -522,9 +749,14 @@ def teclado_panel_config(datos: dict) -> InlineKeyboardMarkup:
     foto_lbl = "📸 Fotos auto: ON" if datos.get("bromas_foto", True) else "📸 Fotos auto: OFF"
     fant_lbl = "👻 Patrulla auto: ON" if datos.get("patrulla_fantasmas", True) else "👻 Patrulla auto: OFF"
 
-    return InlineKeyboardMarkup([
+    filas = [
         [InlineKeyboardButton(f"🎭 {pers_lbl}", callback_data="cfg_pers")],
         [InlineKeyboardButton(f"🗣️ {frec_lbl}", callback_data="cfg_frec")],
+    ]
+    if datos.get("alter_ego"):
+        filas.append([InlineKeyboardButton("🔄 Volver a ser VEX", callback_data="cfg_reset_id")])
+
+    filas.extend([
         [
             InlineKeyboardButton(sup_lbl, callback_data="cfg_sup"),
             InlineKeyboardButton(foto_lbl, callback_data="cfg_foto"),
@@ -546,6 +778,7 @@ def teclado_panel_config(datos: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("👑 Admins", callback_data="cfg_admins"),
         ],
     ])
+    return InlineKeyboardMarkup(filas)
 
 
 async def borrar_despues(msg, segundos: int = 18):
@@ -709,7 +942,9 @@ async def cmd_resumen(update: Update, context: ContextTypes.DEFAULT_TYPE):
         max_tokens=300,
     )
     await update.effective_message.reply_html(f"📰 <b>RESUMEN DEL SALSEO EN EL REFUGIO</b>\n\n{html.escape(resumen)}")
-      async def cmd_roast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+
+async def cmd_roast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mensaje = update.effective_message
     datos = cargar_datos()
     objetivo_nombre = None
@@ -895,7 +1130,9 @@ async def on_salida_miembro(update: Update, context: ContextTypes.DEFAULT_TYPE):
         incluir_historial=False,
     )
     await mensaje.reply_html(f"{base}\n\n🤖 <i>{html.escape(comentario_ia)}</i>")
-      # --- RECEPCIÓN DE FOTOS (PARA REGLAS EN /CONFIG O VISIÓN IA EN EL GRUPO) ---
+
+
+# --- RECEPCIÓN DE FOTOS ---
 async def procesar_foto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mensaje = update.effective_message
     user = update.effective_user
@@ -950,7 +1187,12 @@ async def procesar_foto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat.type in ("group", "supergroup"):
         caption = (mensaje.caption or "").strip()
         bot_info = await context.bot.get_me()
-        es_mencion = bool(re.search(rf"(?i)(\bvex\b|@{re.escape(bot_info.username)})", caption))
+        alter_actual = datos.get("alter_ego")
+        patrones = [r"\bvex\b", rf"@{re.escape(bot_info.username)}"]
+        if alter_actual and alter_actual.get("nombre"):
+            patrones.append(rf"\b{re.escape(alter_actual['nombre'])}\b")
+        es_mencion = any(re.search(rf"(?i){p}", caption) for p in patrones)
+
         if es_mencion:
             await context.bot.send_chat_action(chat_id=chat.id, action="typing")
             tg_file = await context.bot.get_file(mensaje.photo[-1].file_id)
@@ -1043,13 +1285,23 @@ async def procesar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     guardar_datos(datos)
 
+    # 4) Comprobar si Ángel o un admin le cambia el nombre/identidad
+    if await procesar_cambio_identidad(update, context, datos, user, texto):
+        return
+
+    # 5) Respuesta normal o intervención espontánea
     bot_info = await context.bot.get_me()
+    alter_actual = datos.get("alter_ego")
+    patrones = [r"\bvex\b", rf"@{re.escape(bot_info.username)}"]
+    if alter_actual and alter_actual.get("nombre"):
+        patrones.append(rf"\b{re.escape(alter_actual['nombre'])}\b")
+
     es_reply_a_vex = bool(
         mensaje.reply_to_message
         and mensaje.reply_to_message.from_user
         and mensaje.reply_to_message.from_user.id == bot_info.id
     )
-    es_mencion = bool(re.search(rf"(?i)(\bvex\b|@{re.escape(bot_info.username)})", texto))
+    es_mencion = any(re.search(rf"(?i){p}", texto) for p in patrones)
 
     prob = FRECUENCIAS.get(datos.get("frecuencia", "normal"), FRECUENCIAS["normal"])["prob"]
     interviene_solo = (not es_mencion and not es_reply_a_vex and len(texto) > 10 and random.random() < prob)
@@ -1076,6 +1328,8 @@ async def procesar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         respuesta = await consultar_ia(datos, instruccion, incluir_historial=True, imagen_bytes=img_bytes)
         await mensaje.reply_text(respuesta)
+
+
 # --- BOTONES INTERACTIVOS ---
 async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1197,6 +1451,17 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if data == "cfg_reset_id":
+        datos["alter_ego"] = None
+        guardar_datos(datos)
+        await query.answer("Identidad restaurada a VEX.")
+        await query.edit_message_text(
+            texto_panel_config(datos),
+            parse_mode="HTML",
+            reply_markup=teclado_panel_config(datos),
+        )
+        return
+
     if data == "cfg_pers":
         orden = ["dulce", "hdp", "adaptativo"]
         actual = datos.get("personalidad", "adaptativo")
@@ -1257,7 +1522,8 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=teclado_panel_config(datos),
         )
         return
-            if data == "act_fantasma":
+
+    if data == "act_fantasma":
         grupo_id = datos.get("grupo_id")
         if not grupo_id:
             await query.answer("Primero escribe /start en el grupo.", show_alert=True)
